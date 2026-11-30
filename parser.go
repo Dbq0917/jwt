@@ -26,6 +26,12 @@ type Parser struct {
 	decodeStrict bool
 
 	decodePaddingAllowed bool
+
+	// policyResolver maps the verified token's issuer (iss) to the
+	// tenant-specific parsing policy. It is only consulted after the
+	// signature has been verified. A nil result means the issuer is
+	// unknown and the token is rejected.
+	policyResolver PolicyResolver
 }
 
 // NewParser creates a new Parser with the specified options
@@ -110,14 +116,58 @@ func (p *Parser) ParseWithClaims(tokenString string, claims Claims, keyFunc Keyf
 		return token, newError("", ErrTokenSignatureInvalid, err)
 	}
 
+	// Select the tenant-specific policy based on the now-verified issuer.
+	// The policy is only consulted after the signature check, so an
+	// unauthenticated token can never influence leeway, audience or the
+	// accepted signing methods.
+	validator := p.validator
+	if p.policyResolver != nil {
+		issuer, err := claims.GetIssuer()
+		if err != nil {
+			return token, newError("could not read issuer claim", ErrTokenInvalidClaims, err)
+		}
+
+		policy, ok := p.policyResolver(issuer)
+		if !ok {
+			return token, newError(fmt.Sprintf("issuer %q is not a known tenant", issuer), ErrTokenInvalidIssuer)
+		}
+
+		// Work on a copy so concurrent Parse calls on the shared Parser
+		// never mutate each other's validation state.
+		policyValidator := *validator
+		if policy.Leeway != 0 {
+			policyValidator.leeway = policy.Leeway
+		}
+		if len(policy.Audiences) > 0 {
+			policyValidator.expectedAud = policy.Audiences
+		}
+		// A per-tenant policy is authoritative for the issuer it was
+		// resolved from, so disable any parser-wide issuer expectation.
+		policyValidator.expectedIss = ""
+		validator = &policyValidator
+
+		if len(policy.AllowedMethods) > 0 {
+			signingMethodValid := false
+			for _, method := range policy.AllowedMethods {
+				if method == token.Method.Alg() {
+					signingMethodValid = true
+					break
+				}
+			}
+			if !signingMethodValid {
+				return token, newError(fmt.Sprintf("signing method %v is invalid for issuer %q", token.Method.Alg(), issuer), ErrTokenSignatureInvalid)
+			}
+		}
+	}
+
 	// Validate Claims
 	if !p.skipClaimsValidation {
 		// Make sure we have at least a default validator
-		if p.validator == nil {
-			p.validator = NewValidator()
+		if validator == nil {
+			validator = NewValidator()
 		}
 
-		if err := p.validator.Validate(claims); err != nil {
+		if err := validator.Validate(claims); err != nil {
 			return token, newError("", ErrTokenInvalidClaims, err)
 		}
 	}

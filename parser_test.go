@@ -916,3 +916,311 @@ func benchmarkSigning(b *testing.B, method jwt.SigningMethod, key any) {
 		}
 	})
 }
+
+const (
+	tenantStrictIssuer = "https://strict.example.com"
+	tenantLegacyIssuer = "https://legacy.example.com"
+	rsaKeyID           = "rsa-2026"
+	ecKeyID            = "ec-2026"
+)
+
+// tenantKeyFunc resolves the verification key by the token's kid header,
+// mirroring the gateway behavior of selecting the key before any
+// tenant-specific policy is consulted.
+func tenantKeyFunc(token *jwt.Token) (any, error) {
+	switch token.Header[jwt.HeaderKeyID] {
+	case rsaKeyID:
+		return jwtTestDefaultKey, nil
+	case ecKeyID:
+		return jwtTestEC256PublicKey, nil
+	default:
+		return nil, errKeyFuncError
+	}
+}
+
+// tenantKeySetFunc returns every active tenant key as a VerificationKeySet
+// so rotation can be exercised without knowing the current key id.
+func tenantKeySetFunc(*jwt.Token) (any, error) {
+	return jwt.VerificationKeySet{Keys: []jwt.VerificationKey{jwtTestDefaultKey, jwtTestEC256PublicKey}}, nil
+}
+
+func signTenantToken(claims jwt.Claims, method jwt.SigningMethod, kid string) string {
+	var privateKey any
+	switch method {
+	case jwt.SigningMethodRS256:
+		privateKey = jwtTestRSAPrivateKey
+	case jwt.SigningMethodES256:
+		privateKey = jwtTestEC256PrivateKey
+	case jwt.SigningMethodNone:
+		privateKey = jwt.UnsafeAllowNoneSignatureType
+	default:
+		return ""
+	}
+
+	token := jwt.NewWithClaims(method, claims)
+	token.Header[jwt.HeaderKeyID] = kid
+	signed, err := token.SignedString(privateKey)
+	if err != nil {
+		panic(err)
+	}
+
+	return signed
+}
+
+var tenantPolicyTestData = []struct {
+	name        string
+	issuer      string
+	method      jwt.SigningMethod
+	kid         string
+	keyFunc     jwt.Keyfunc
+	claims      *jwt.RegisteredClaims
+	valid       bool
+	err         error
+	signWithKey jwt.SigningMethod // method used to actually sign the token; defaults to method
+}{
+	{
+		name:    "strict tenant rejects 1m skew with 30s leeway",
+		issuer:  tenantStrictIssuer,
+		method:  jwt.SigningMethodRS256,
+		kid:     rsaKeyID,
+		keyFunc: tenantKeyFunc,
+		claims: &jwt.RegisteredClaims{
+			Issuer:    tenantStrictIssuer,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(-time.Minute)),
+			Audience:  jwt.ClaimStrings{"api-gateway"},
+		},
+		valid: false,
+		err:   jwt.ErrTokenExpired,
+	},
+	{
+		name:    "strict tenant accepts 20s skew with 30s leeway",
+		issuer:  tenantStrictIssuer,
+		method:  jwt.SigningMethodRS256,
+		kid:     rsaKeyID,
+		keyFunc: tenantKeyFunc,
+		claims: &jwt.RegisteredClaims{
+			Issuer:    tenantStrictIssuer,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(-20 * time.Second)),
+			Audience:  jwt.ClaimStrings{"api-gateway"},
+		},
+		valid: true,
+	},
+	{
+		name:    "legacy tenant accepts 4m skew with 5m leeway",
+		issuer:  tenantLegacyIssuer,
+		method:  jwt.SigningMethodES256,
+		kid:     ecKeyID,
+		keyFunc: tenantKeyFunc,
+		claims: &jwt.RegisteredClaims{
+			Issuer:    tenantLegacyIssuer,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(-4 * time.Minute)),
+			Audience:  jwt.ClaimStrings{"legacy-audience"},
+		},
+		valid: true,
+	},
+	{
+		name:    "unknown issuer is rejected after signature verification",
+		issuer:  "https://unknown.example.com",
+		method:  jwt.SigningMethodRS256,
+		kid:     rsaKeyID,
+		keyFunc: tenantKeyFunc,
+		claims: &jwt.RegisteredClaims{
+			Issuer:    "https://unknown.example.com",
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		},
+		valid: false,
+		err:   jwt.ErrTokenInvalidIssuer,
+	},
+	{
+		name:    "ES256 token rejected by RS256-only tenant policy",
+		issuer:  tenantStrictIssuer,
+		method:  jwt.SigningMethodRS256,
+		kid:     ecKeyID,
+		keyFunc: tenantKeyFunc,
+		claims: &jwt.RegisteredClaims{
+			Issuer:    tenantStrictIssuer,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			Audience:  jwt.ClaimStrings{"api-gateway"},
+		},
+		signWithKey: jwt.SigningMethodES256,
+		valid:       false,
+		err:         jwt.ErrTokenSignatureInvalid,
+	},
+	{
+		name:    "wrong audience is rejected for tenant",
+		issuer:  tenantStrictIssuer,
+		method:  jwt.SigningMethodRS256,
+		kid:     rsaKeyID,
+		keyFunc: tenantKeyFunc,
+		claims: &jwt.RegisteredClaims{
+			Issuer:    tenantStrictIssuer,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			Audience:  jwt.ClaimStrings{"other-service"},
+		},
+		valid: false,
+		err:   jwt.ErrTokenInvalidAudience,
+	},
+	{
+		name:    "missing audience is rejected for tenant",
+		issuer:  tenantLegacyIssuer,
+		method:  jwt.SigningMethodES256,
+		kid:     ecKeyID,
+		keyFunc: tenantKeyFunc,
+		claims: &jwt.RegisteredClaims{
+			Issuer:    tenantLegacyIssuer,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		},
+		valid: false,
+		err:   jwt.ErrTokenRequiredClaimMissing,
+	},
+	{
+		name:    "none algorithm stays rejected even if listed in a policy",
+		issuer:  tenantStrictIssuer,
+		method:  jwt.SigningMethodRS256,
+		kid:     rsaKeyID,
+		keyFunc: tenantKeyFunc,
+		claims: &jwt.RegisteredClaims{
+			Issuer:    tenantStrictIssuer,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			Audience:  jwt.ClaimStrings{"api-gateway"},
+		},
+		signWithKey: jwt.SigningMethodNone,
+		valid:       false,
+		err:         jwt.ErrTokenSignatureInvalid,
+	},
+	{
+		name:    "rotated key is accepted through a verification key set",
+		issuer:  tenantLegacyIssuer,
+		method:  jwt.SigningMethodES256,
+		kid:     ecKeyID,
+		keyFunc: tenantKeySetFunc,
+		claims: &jwt.RegisteredClaims{
+			Issuer:    tenantLegacyIssuer,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+			Audience:  jwt.ClaimStrings{"legacy-audience"},
+		},
+		valid: true,
+	},
+}
+
+func TestParser_ParseWithIssuerPolicies(t *testing.T) {
+	policies := map[string]jwt.IssuerPolicy{
+		tenantStrictIssuer: {
+			Leeway:         30 * time.Second,
+			AllowedMethods: []string{jwt.SigningMethodRS256.Alg()},
+			Audiences:      []string{"api-gateway"},
+		},
+		tenantLegacyIssuer: {
+			Leeway:         5 * time.Minute,
+			AllowedMethods: []string{jwt.SigningMethodES256.Alg()},
+			Audiences:      []string{"legacy-audience"},
+		},
+	}
+
+	// One parser instance is shared by every request, mirroring the
+	// gateway deployment: no per-request NewParser allocation.
+	sharedParser := jwt.NewParser(jwt.WithIssuerPolicies(policies))
+
+	for _, data := range tenantPolicyTestData {
+		t.Run(data.name, func(t *testing.T) {
+			signingMethod := data.method
+			if data.signWithKey != nil {
+				signingMethod = data.signWithKey
+			}
+
+			tokenString := signTenantToken(data.claims, signingMethod, data.kid)
+
+			token, err := sharedParser.ParseWithClaims(tokenString, &jwt.RegisteredClaims{}, data.keyFunc)
+
+			if data.valid && err != nil {
+				t.Errorf("[%v] Error while verifying token: %v", data.name, err)
+			}
+
+			if !data.valid && err == nil {
+				t.Fatalf("[%v] Invalid token passed validation", data.name)
+			}
+
+			if data.err != nil && !errors.Is(err, data.err) {
+				t.Errorf("[%v] Expected error %v, got %v", data.name, data.err, err)
+			}
+
+			if data.valid && (token == nil || !token.Valid) {
+				t.Errorf("[%v] Token.Valid mismatch. Expecting true", data.name)
+			}
+		})
+	}
+}
+
+func TestParser_WithIssuerPolicyResolverRejectsUnknownIssuer(t *testing.T) {
+	policies := jwt.PolicyResolverMap{
+		tenantStrictIssuer: {
+			Leeway:         30 * time.Second,
+			AllowedMethods: []string{jwt.SigningMethodRS256.Alg()},
+		},
+	}
+	parser := jwt.NewParser(jwt.WithIssuerPolicyResolver(policies.Resolve))
+
+	tokenString := signTenantToken(
+		&jwt.RegisteredClaims{
+			Issuer:    "https://unknown.example.com",
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		},
+		jwt.SigningMethodRS256,
+		rsaKeyID,
+	)
+
+	_, err := parser.ParseWithClaims(tokenString, &jwt.RegisteredClaims{}, tenantKeyFunc)
+	if !errors.Is(err, jwt.ErrTokenInvalidIssuer) {
+		t.Fatalf("Expected ErrTokenInvalidIssuer for unknown issuer, got %v", err)
+	}
+}
+
+func TestParser_IssuerPoliciesSafeForConcurrentUse(t *testing.T) {
+	policies := map[string]jwt.IssuerPolicy{
+		tenantStrictIssuer: {Leeway: 30 * time.Second},
+		tenantLegacyIssuer: {Leeway: 5 * time.Minute},
+	}
+	// A permissive parser-wide leeway must never leak into the strict
+	// tenant when the policy is applied concurrently.
+	sharedParser := jwt.NewParser(
+		jwt.WithLeeway(10*time.Minute),
+		jwt.WithIssuerPolicies(policies),
+	)
+
+	strictToken := signTenantToken(
+		&jwt.RegisteredClaims{
+			Issuer:    tenantStrictIssuer,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(-time.Minute)),
+		},
+		jwt.SigningMethodRS256,
+		rsaKeyID,
+	)
+	legacyToken := signTenantToken(
+		&jwt.RegisteredClaims{
+			Issuer:    tenantLegacyIssuer,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(-4 * time.Minute)),
+		},
+		jwt.SigningMethodES256,
+		ecKeyID,
+	)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			if _, err := sharedParser.ParseWithClaims(legacyToken, &jwt.RegisteredClaims{}, tenantKeyFunc); err != nil {
+				t.Errorf("legacy token failed: %v", err)
+				return
+			}
+		}
+	}()
+
+	for i := 0; i < 200; i++ {
+		_, err := sharedParser.ParseWithClaims(strictToken, &jwt.RegisteredClaims{}, tenantKeyFunc)
+		if !errors.Is(err, jwt.ErrTokenExpired) {
+			t.Fatalf("strict tenant leeway leaked from concurrent parse, expected ErrTokenExpired, got %v", err)
+		}
+	}
+
+	<-done
+}
